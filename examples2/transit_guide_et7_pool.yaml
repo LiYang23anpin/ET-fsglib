@@ -5,13 +5,13 @@ project:
   output_dir: outputs/debug
 
 guide_pool:
-  dataset_parent: /cluster/home/liyang/Transit/Simulation/guide_1min_10p5m_100star
+  dataset_parent: /home/liyang/ET7/Results/Transit/Simulation/guide_60frm_Opt50_QE70_mag99
   dataset_name_template: transit_full_{suffix}
   suffixes: ["01"]
   suffix_start_end: null
   # default_suffixes: ["01"]
   n_frames: 60
-  output_root: /cluster/home/liyang/Transit/AttitudeAlgorithm/ph7_transit_10p5m_100star_att2
+  output_root: /home/liyang/ET7/Results/Transit/AttitudeAlgorithm/tran_60frm_opt50_QE70_mag99_att
   output_subdir_template: transit_att_{suffix}
   output_leaf_dir: joint_multiframe
   output_name_prefix: tran_suffix

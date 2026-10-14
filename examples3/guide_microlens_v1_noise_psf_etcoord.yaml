@@ -1,0 +1,190 @@
+project:
+  name: fsglib_microlens_joint_multiframe_pool
+  mode: init
+  save_debug: true
+  output_dir: outputs/debug
+
+guide_pool:
+  dataset_parent: /home/liyang/ET7/Results/Microlens/Simulation99m/ly5_500star_jit0p6
+  dataset_name_template: micro_single_{suffix}
+  suffixes: ["01"]
+  suffix_start_end: null
+  n_frames: 60
+  output_root: /home/liyang/ET7/Results/Microlens/AttitudeAlgorithm/ly5_500star_jit0p6_att
+  output_subdir_template: microlens_att_{suffix}
+  output_leaf_dir: joint_multiframe
+  output_name_prefix: microlens_suffix
+  result_filename_template: "{output_name_prefix}_{suffix}_result_joint_f{frame_index:04d}.json"
+  audit_filename_template: "{output_name_prefix}_{suffix}_error_audit_joint_f{frame_index:04d}.json"
+  budget_filename_template: "{output_name_prefix}_{suffix}_error_budget_joint_f{frame_index:04d}.json"
+  summary_filename_template: run_summary_{run_timestamp}.json
+
+guide_init:
+  dataset_root: /home/liyang/ET7/Results/Microlens/Simulation99m/ly5_500star_jit0p6/microlens_single_01
+  frame_index: 0
+  max_observed_per_detector: 100
+  observed_selection_sort: peak_flux_snr
+  los_geometry_mode: exact_et_focalplane
+  frame_alignment_grid_size: 13
+  catalog_g_mag_min: null
+  attitude_exclude_bright_g_mag_min: null
+  catalog_g_mag_max: 16.0
+  reference_candidate_pool_csv: /home/liyang/ETguider/gaia_dr3_19mag/catalog/guide_microlens_subcatalogs/strict_glt16_plus_blended_addback_no_glt16_neighbor_within10_fullgaia_cleaned.csv
+  reference_candidate_pool_projected_cache_csv: /home/liyang/ETguider/gaia_dr3_19mag/catalog/guide_microlens_subcatalogs/strict_glt16_plus_blended_addback_no_glt16_neighbor_within10_fullgaia_cleaned__projected_cache.csv
+  reference_candidate_pool_detector_map:
+    guide_top: guide_top
+    guide_left: guide_left
+    guide_bottom: guide_bottom
+    guide_right: guide_right
+  reference_preselect_topk_per_detector: 500
+  reference_isolation_radius_pix: 10.0
+  reference_topk_per_detector: 260
+  attitude_topk_per_detector: 100
+  allow_missing_detector_batches: true
+  target_epoch: 2000.0
+  detector_batches:
+    - detector_id: guide_top
+      batch_name: batch0_guide_top_ra269.0166_dec-28.1059
+    - detector_id: guide_left
+      batch_name: batch1_guide_left_ra267.6978_dec-29.4943
+    - detector_id: guide_bottom
+      batch_name: batch2_guide_bottom_ra269.3037_dec-30.6484
+    - detector_id: guide_right
+      batch_name: batch3_guide_right_ra270.6153_dec-29.2442
+
+et_coord:
+  src_dir: /home/liyang/ET7/et_focalplane/src
+  data_dir: /home/liyang/ET7/et_focalplane/data_microlens
+  config_factory: microlens_guide_only
+  strict_validation: false
+  gaia_root_dir: /home/liyang/ETguider/gaia_dr3_19mag
+  gaia_cache_size: 0
+
+detector:
+  num_detectors: 4
+  image_height: 2049
+  image_width: 2049
+  pixel_size_um: 6.5
+  adc_bit_depth: 12
+  adc_min_value: 0.0
+  saturation_value: 4095.0
+  bias_level_adu: 135.0
+  gain_electrons_per_adu: 0.45454545454545453
+  bad_pixel_map: null
+
+preprocess:
+  enable_bias_subtraction: false
+  enable_dark_subtraction: false
+  enable_flat_field: false
+  enable_bad_pixel_mask: false
+  enable_fpn_subtraction: false
+  enable_adc_clip: true
+  enable_saturation_guard: true
+  saturation_mask_dilation_pix: 0
+  enable_background_subtraction: true
+  background_method: sigma_clip_global
+  sigma_clip_k: 3.0
+  sigma_clip_max_iters: 3
+  background_mesh_size: 128
+  variance_model: empirical_robust
+  gain_e_per_dn: 0.45454545454545453
+  denoise_method: none
+
+extract:
+  backend: hysteresis
+  detection_mode: local_peak
+  local_peak:
+    filter_size: 9
+    threshold_value: 20.0
+    threshold_sigma: null
+    centroid_method: fixed_window_first_moment
+    centroid_window_size: 11
+  detection_image: snr
+  seed_threshold_sigma: 5.0
+  grow_threshold_sigma: 3.0
+  min_area: 5
+  max_area: 200
+  centroid_method: weighted_centroid
+  centroid_window:
+    center: peak
+    size: 31
+  bbox_expand: 2
+  reject_edge_margin: 3
+  max_ellipticity: 0.8
+  reject_degenerate_sources: true
+  min_fwhm_pix: null
+  max_sharpness: 10.0
+  reject_artifact_mask_overlap: true
+  artifact_mask_margin_pix: 2
+  centroid_covariance:
+    min_sigma_pix: 0.03
+    jacobian_step_pix: 0.01
+  deblend:
+    enabled: true
+    policy: flag_only
+    peak_threshold_sigma: null
+  photutils:
+    threshold_sigma: 3.0
+    npixels: 5
+    deblend_nlevels: 32
+    deblend_contrast: 0.001
+
+match:
+  algorithm: predicted_position_and_local_pyramid
+  mode: init
+  validate_max_residual_arcsec: 10.0
+  validate_max_residual_pix: 3.0
+  validate_min_support: 5
+  enforce_unique_assignment: true
+  local_pyramid:
+    enabled: true
+    max_observed_stars: 80
+    max_reference_stars: 350
+    seed_scopes: ["single_detector", "mixed_detector"]
+    pair_angle_tol_arcsec_single_detector: 120.0
+    pair_angle_tol_arcsec_mixed_detector: 300.0
+    seed_rms_gate_arcsec: 60.0
+    seed_max_gate_arcsec: 180.0
+    expansion_policy: predicted_xy
+    geometry_only_allowed: false
+    reacquire_expansion_policy: seed_attitude_only
+    reacquire_geometry_only_allowed: true
+    expand_angular_gate_arcsec: 10.0
+    expand_pixel_gate_pix: 3.0
+    min_expanded_matches: 5
+    ambiguity_min_score_margin: 1.0
+    detector_mean_warn_pix: 5.0
+    detector_mean_reject_pix: 25.0
+    detector_rms_reject_pix: 25.0
+    detector_max_reject_pix: 50.0
+    mixed_detector_reject_on_detector_warning: true
+    photometric_rank_weight: 0.0
+    seed_consistency_penalty: 1.0e-6
+
+attitude:
+  solver: quest
+  min_stars_mathematical: 2
+  min_stars_operational: 4
+  weight_mode: variance_snr_hybrid
+  estimate_covariance: true
+  covariance_rank_tol: 1.0e-12
+  outlier_reject_enable: true
+  outlier_reject_mode: sigma_clip_iterative
+  outlier_max_residual_arcsec: 30.0
+  outlier_sigma_clip: 3.0
+  outlier_use_measurement_sigma: true
+  outlier_sigma_floor_arcsec: 2.0
+  outlier_mad_fallback_enable: true
+  outlier_mad_min_sigma_arcsec: 1.0e-6
+  outlier_max_reject_per_iteration: 1
+  min_active_detectors_valid: null
+  max_iterations: 5
+
+evaluation:
+  guide_error_audit:
+    enabled: true
+    truth_match_radius_pix: 2.0
+  saturation_audit:
+    enabled: false
+    include_records: false
+    max_records: 200

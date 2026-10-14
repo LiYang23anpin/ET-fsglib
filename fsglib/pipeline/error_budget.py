@@ -6,6 +6,11 @@ from typing import Any
 import numpy as np
 
 from fsglib.common.types import ErrorBudgetLedger, ErrorBudgetTerm
+from fsglib.extract.quality import (
+    BLEND_MULTIPEAK_COMPONENTS_KEY,
+    BLEND_MULTIPEAK_LIKELIHOOD_KEY,
+    blend_multipeak_fields_from_flags,
+)
 
 
 _FAKE_ASSET_MARKERS = ("pr09_fake", "fake", "dummy", "noop", "no-op")
@@ -346,6 +351,12 @@ def _per_star_records(observed: list[Any], matching: Any, solution: Any, max_rec
         source_id = str(getattr(star, "source_id", ""))
         observed_star = observed_by_source.get(source_id)
         flags = getattr(star, "flags", {}) or {}
+        observed_flags = getattr(observed_star, "flags", {}) or {}
+        blend_fields = blend_multipeak_fields_from_flags(
+            flags if flags else observed_flags,
+            snr=None if observed_star is None else getattr(observed_star, "snr", None),
+            flux=None if observed_star is None else getattr(observed_star, "flux", None),
+        )
         record = {
             "detector_id": getattr(star, "detector_id", None),
             "source_id": source_id,
@@ -357,6 +368,8 @@ def _per_star_records(observed: list[Any], matching: Any, solution: Any, max_rec
             "weight": _safe_float(getattr(star, "weight", None)),
             "match_score": _safe_float(getattr(star, "match_score", None)),
             "snr": None if observed_star is None else _safe_float(getattr(observed_star, "snr", None)),
+            "blend_multipeak_likelihood": blend_fields[BLEND_MULTIPEAK_LIKELIHOOD_KEY],
+            "blend_multipeak_components": blend_fields[BLEND_MULTIPEAK_COMPONENTS_KEY],
             "rejected": source_id in rejected_by_source,
             "rejection_reasons": rejected_by_source.get(source_id, []),
         }

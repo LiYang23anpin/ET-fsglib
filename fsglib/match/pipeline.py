@@ -2,6 +2,7 @@ from scipy.optimize import linear_sum_assignment
 
 from fsglib.common.types import MatchedStar, MatchingContext, MatchingResult, ObservedStar
 from fsglib.ephemeris.types import ReferenceStar
+from fsglib.extract.quality import blend_multipeak_fields_from_flags
 
 
 CandidateEdge = tuple[float, int, int, ObservedStar, ReferenceStar]
@@ -26,6 +27,7 @@ def _build_matched_star(obs: ObservedStar, ref: ReferenceStar, dist2: float) -> 
             "sigma_angle_arcsec": obs.sigma_angle_arcsec,
             "weight_source": obs.flags.get("weight_source"),
             "weight_mode": obs.flags.get("weight_mode"),
+            **blend_multipeak_fields_from_flags(obs.flags, snr=obs.snr, flux=obs.flux),
         },
     )
 
@@ -282,6 +284,8 @@ def match_stars(
     local_matches = local_result.matched
     triangle_matches: list[MatchedStar] = []
     pyramid_result: MatchingResult | None = None
+    pyramid_skipped = False
+    pyramid_skip_reason = None
 
     if algorithm in {"triangle", "local_triangle"}:
         triangle_matches = _match_with_triangle(ctx.observed_stars, reference_stars, cfg)
@@ -292,7 +296,36 @@ def match_stars(
     }:
         from fsglib.match.pyramid import match_local_pyramid
 
-        if algorithm in {"local_pyramid", "predicted_position_and_local_pyramid"} or not local_result.success:
+        pyramid_cfg = cfg.get("match", {}).get("local_pyramid", {}) or {}
+        skip_when_predicted_success = bool(
+            pyramid_cfg.get("skip_when_predicted_success", False)
+        )
+        if algorithm == "predicted_position_and_local_pyramid" and skip_when_predicted_success:
+            skip_min_matches = int(
+                pyramid_cfg.get(
+                    "skip_min_predicted_matches",
+                    cfg.get("match", {}).get("validate_min_support", 3),
+                )
+                or 0
+            )
+            skip_max_mean_residual_pix = pyramid_cfg.get(
+                "skip_max_mean_residual_pix",
+                cfg.get("match", {}).get("validate_max_residual_pix"),
+            )
+            mean_residual_pix = local_result.debug.get("mean_residual_pix")
+            residual_ok = (
+                skip_max_mean_residual_pix is None
+                or mean_residual_pix is None
+                or float(mean_residual_pix) <= float(skip_max_mean_residual_pix)
+            )
+            # 新增：predicted-position已经给出稳定解时，可跳过昂贵的pyramid对比。
+            if local_result.success and len(local_matches) >= skip_min_matches and residual_ok:
+                pyramid_skipped = True
+                pyramid_skip_reason = "predicted_position_success"
+
+        if not pyramid_skipped and (
+            algorithm in {"local_pyramid", "predicted_position_and_local_pyramid"} or not local_result.success
+        ):
             pyramid_mode = "reacquire" if algorithm == "predicted_position_with_pyramid_reacquire" else ctx.mode
             if ctx.match_cache is None:
                 pyramid_result = match_local_pyramid(ctx.observed_stars, reference_stars, cfg, pyramid_mode=pyramid_mode)
@@ -359,6 +392,8 @@ def match_stars(
             "num_local_pyramid_matches": 0 if pyramid_result is None else len(pyramid_result.matched),
             "num_reference_stars": len(reference_stars),
             "num_candidate_edges": local_result.debug.get("num_candidate_edges", 0),
+            "pyramid_skipped": pyramid_skipped,
+            "pyramid_skip_reason": pyramid_skip_reason,
             "unique_assignment_enabled": (
                 True if selected_strategy == "local_pyramid" else local_result.debug.get("unique_assignment_enabled", False)
             ),

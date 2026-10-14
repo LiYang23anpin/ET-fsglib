@@ -134,6 +134,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--suffixes", type=str, default=None)
     parser.add_argument("--suffix_start_end", type=str, default=None)
     parser.add_argument("--n_frames", type=int, default=None)
+    parser.add_argument("--frame_start_end", type=str, default=None)
     parser.add_argument("--output_root", type=str, default=None)
     parser.add_argument("--dataset_parent", type=str, default=None)
     parser.add_argument("--dataset_name_template", type=str, default=None)
@@ -170,6 +171,24 @@ def _parse_suffix_start_end(value: object) -> tuple[int, int]:
     if suffix_end < suffix_start:
         raise ValueError("suffix_start_end end must be >= start")
     return suffix_start, suffix_end
+
+
+def _parse_frame_start_end(value: object) -> tuple[int, int]:
+    if isinstance(value, str):
+        parts = [part.strip() for part in value.split(",")]
+    elif isinstance(value, (list, tuple)):
+        parts = [str(part).strip() for part in value]
+    else:
+        raise ValueError("frame_start_end must be a string like '44,59' or a 2-item list")
+    if len(parts) != 2:
+        raise ValueError("frame_start_end must contain exactly two integers")
+    frame_start = int(parts[0])
+    frame_end = int(parts[1])
+    if frame_start < 0:
+        raise ValueError("frame_start_end start must be >= 0")
+    if frame_end < frame_start:
+        raise ValueError("frame_start_end end must be >= start")
+    return frame_start, frame_end
 
 
 def _build_suffixes(pool_cfg: dict, default_suffixes: list[str] | None = None) -> tuple[list[str], str]:
@@ -282,6 +301,8 @@ def _load_config(args: argparse.Namespace) -> dict:
         if args.n_frames < 1:
             raise ValueError("--n_frames must be a positive integer")
         cfg["guide_pool"]["n_frames"] = args.n_frames
+    if args.frame_start_end is not None:
+        cfg["guide_pool"]["frame_start_end"] = args.frame_start_end
     if args.output_root is not None:
         cfg["guide_pool"]["output_root"] = args.output_root
     if args.dataset_parent is not None:
@@ -833,6 +854,16 @@ def main() -> None:
     default_suffixes = pool_cfg.get("default_suffixes", ["01"])
     suffixes, suffix_source = _build_suffixes(pool_cfg, default_suffixes=default_suffixes)
     n_frames = int(pool_cfg.get("n_frames", 100))
+    frame_start_end = pool_cfg.get("frame_start_end")
+    if frame_start_end is None:
+        frame_start = 0
+        frame_end = n_frames - 1
+    else:
+        frame_start, frame_end = _parse_frame_start_end(frame_start_end)
+        if frame_end >= n_frames:
+            raise ValueError(
+                f"frame_start_end end={frame_end} exceeds n_frames-1={n_frames - 1}"
+            )
     output_root = Path(pool_cfg["output_root"]).expanduser()
     output_subdir_template = pool_cfg.get("output_subdir_template", "transit_att_{suffix}")
     output_leaf_dir = pool_cfg.get("output_leaf_dir", "joint_multiframe")
@@ -864,10 +895,11 @@ def main() -> None:
     print(f"- suffix_source: {suffix_source}")
     print(f"- suffixes ({len(suffixes)}): {suffixes}")
     print(f"- n_frames: {n_frames}")
+    print(f"- frame_range: {frame_start}-{frame_end}")
     print(f"- match_algorithm: {cfg['match'].get('algorithm')}")
     print(f"- detector.saturation_value: {cfg.get('detector', {}).get('saturation_value')}")
     print(f"- attitude_exclude_bright_g_mag_min: {cfg['guide_init'].get('attitude_exclude_bright_g_mag_min')}")
-    print(f"- output_result_example: {(first_output_dir / _render_output_filename(result_filename_template, output_name_prefix=output_name_prefix, suffix=first_suffix, frame_index=0, dataset_name=first_dataset_name)).resolve()}")
+    print(f"- output_result_example: {(first_output_dir / _render_output_filename(result_filename_template, output_name_prefix=output_name_prefix, suffix=first_suffix, frame_index=frame_start, dataset_name=first_dataset_name)).resolve()}")
     print(f"- output_summary: {(output_root / summary_filename).resolve()}")
     print("=" * 80)
 
@@ -912,7 +944,7 @@ def main() -> None:
             )
             continue
 
-        for frame_index in range(n_frames):
+        for frame_index in range(frame_start, frame_end + 1):
             try:
                 result = runner.run_frame(frame_index)
             except Exception as exc:  # noqa: BLE001

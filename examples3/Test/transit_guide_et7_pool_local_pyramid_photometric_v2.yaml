@@ -1,0 +1,170 @@
+project:
+  name: et7_transit_guide_joint_multiframe_pool
+  mode: init
+  save_debug: true
+  output_dir: outputs/debug
+
+guide_pool:
+  dataset_parent: /home/liyang/ET7/Results/Transit/Simulation/guide_60frm_Opt50_QE70_mag99
+  dataset_name_template: transit_full_{suffix}
+  suffixes: ["01"]
+  suffix_start_end: null
+  # default_suffixes: ["01"]
+  n_frames: 60
+  output_root: /home/liyang/ET7/Results/Transit/AttitudeAlgorithm/tran_60frm_opt50_QE70_mag99_att
+  output_subdir_template: transit_att_{suffix}
+  output_leaf_dir: joint_multiframe
+  output_name_prefix: tran_suffix
+  result_filename_template: "{output_name_prefix}_{suffix}_result_joint_f{frame_index:04d}.json"
+  audit_filename_template: "{output_name_prefix}_{suffix}_error_audit_joint_f{frame_index:04d}.json"
+  budget_filename_template: "{output_name_prefix}_{suffix}_error_budget_joint_f{frame_index:04d}.json"
+  summary_filename_template: run_summary_{run_timestamp}.json
+
+guide_init:
+  dataset_root: /cluster/home/liyang/Transit/Simulation/guide_1min_10p5m_100star/transit_full_01
+  frame_index: 0
+  max_observed_per_detector: 300
+  los_geometry_mode: exact_et_focalplane
+  frame_alignment_grid_size: 13
+  catalog_g_mag_max: 14
+  reference_candidate_pool_csv: /home/liyang/ETguider/gaia_dr3_19mag/catalog/guide_transit_subcatalogs/transit_guide_candidate_no_neighbor20_Glt14.csv
+  reference_candidate_pool_detector_map:
+    guide_left: transit_guide_0
+    guide_top: transit_guide_1
+    guide_right: transit_guide_2
+    guide_bottom: transit_guide_3
+  reference_preselect_topk_per_detector: 350 # before star isolation. Should be >= reference_topk_per_detector, and can be much larger to allow more candidates for isolation.
+  reference_isolation_radius_pix: 10.0
+  reference_topk_per_detector: 250 # 每探测器匹配参考星主限额（用于构建 matching 的 reference）。
+  attitude_exclude_bright_g_mag_min: null #10.5
+  attitude_topk_per_detector: 100 # 每探测器姿态解算星限额：在 matching.matched 里按 g_mean_mag 从亮到暗再截断。
+  allow_missing_detector_batches: true
+  target_epoch: 2000.0
+  detector_batches:
+    - detector_id: guide_left
+      batch_name: batch0_ra278.1844_dec37.5704
+    - detector_id: guide_top
+      batch_name: batch1_ra269.5821_dec57.8997
+    - detector_id: guide_right
+      batch_name: batch2_ra310.6239_dec59.2676
+    - detector_id: guide_bottom
+      batch_name: batch3_ra305.0356_dec38.4755
+
+et_coord:
+  src_dir: /cluster/home/liyang/cluster_ET7/et_focalplane/src
+  data_dir: /cluster/home/liyang/cluster_ET7/et_focalplane/data
+  gaia_root_dir: /home/liyang/ETguider/gaia_dr3_19mag
+  config_factory: transit_guide_only
+  strict_validation: false
+
+detector:
+  num_detectors: 4
+  image_height: 2049
+  image_width: 2049
+  pixel_size_um: 6.5
+  adc_bit_depth: 12
+  adc_min_value: 0.0
+  # saturation_value: 1800.0
+  bias_level_adu: 135.0
+  gain_electrons_per_adu: 0.45454545454545453
+  bad_pixel_map: null
+
+preprocess:
+  enable_bias_subtraction: false
+  enable_dark_subtraction: false
+  enable_flat_field: false
+  enable_bad_pixel_mask: false
+  enable_fpn_subtraction: false
+  enable_adc_clip: true
+  enable_saturation_guard: true
+  saturation_mask_dilation_pix: 3
+  enable_background_subtraction: true
+  background_method: sigma_clip_global
+  sigma_clip_k: 3.0
+  sigma_clip_max_iters: 3
+  background_mesh_size: 64
+  variance_model: empirical_robust
+  gain_e_per_dn: 0.45454545454545453
+  denoise_method: none
+
+extract:
+  detection_image: snr
+  seed_threshold_sigma: 5.0
+  grow_threshold_sigma: 3.0
+  min_area: 5
+  max_area: 200
+  centroid_method: weighted_centroid
+  centroid_window:
+    center: peak
+    size: 31
+  bbox_expand: 2
+  reject_edge_margin: 3
+  max_ellipticity: 0.8
+  reject_degenerate_sources: true
+  min_fwhm_pix: null
+  max_sharpness: 10.0
+  reject_artifact_mask_overlap: true
+  artifact_mask_margin_pix: 2
+  centroid_covariance:
+    min_sigma_pix: 0.03
+    jacobian_step_pix: 0.01
+  deblend:
+    enabled: true
+    policy: flag_only
+    peak_threshold_sigma: null
+
+match:
+  algorithm: local_pyramid
+  mode: init
+  validate_max_residual_arcsec: 10.0
+  validate_max_residual_pix: 3.0
+  validate_min_support: 5
+  enforce_unique_assignment: true
+  local_pyramid:
+    enabled: true
+    max_observed_stars: 80
+    max_reference_stars: 350
+    seed_scopes: ["single_detector", "mixed_detector"]
+    pair_angle_tol_arcsec_single_detector: 120.0
+    pair_angle_tol_arcsec_mixed_detector: 300.0
+    seed_rms_gate_arcsec: 60.0
+    seed_max_gate_arcsec: 180.0
+    expansion_policy: predicted_xy
+    geometry_only_allowed: false
+    reacquire_expansion_policy: seed_attitude_only
+    reacquire_geometry_only_allowed: true
+    expand_angular_gate_arcsec: 30.0
+    expand_pixel_gate_pix: 3.0
+    min_expanded_matches: 5
+    ambiguity_min_score_margin: 1.0
+    detector_mean_warn_pix: 5.0
+    detector_mean_reject_pix: 25.0
+    detector_rms_reject_pix: 25.0
+    detector_max_reject_pix: 50.0
+    mixed_detector_reject_on_detector_warning: true
+    photometric_rank_weight: 0.2 #用观测星 snr/flux 排名和 reference g_mean_mag 排名做 penalty，权重越大越重视排名。这个是为了在匹配时优先考虑亮星，减少暗星误匹配的风险。
+    seed_consistency_penalty: 1.0e-6
+
+attitude:
+  solver: quest
+  min_stars_mathematical: 2
+  min_stars_operational: 4
+  weight_mode: variance_snr_hybrid
+  estimate_covariance: true
+  covariance_rank_tol: 1.0e-12
+  outlier_reject_enable: true
+  outlier_reject_mode: sigma_clip_iterative
+  outlier_max_residual_arcsec: 30.0
+  outlier_sigma_clip: 3.0
+  outlier_use_measurement_sigma: true
+  outlier_sigma_floor_arcsec: 2.0
+  outlier_mad_fallback_enable: true
+  outlier_mad_min_sigma_arcsec: 1.0e-6
+  outlier_max_reject_per_iteration: 1
+  min_active_detectors_valid: null
+  max_iterations: 5
+
+evaluation:
+  guide_error_audit:
+    enabled: true
+    truth_match_radius_pix: 2.0

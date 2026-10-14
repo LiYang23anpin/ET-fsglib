@@ -12,6 +12,7 @@ from scipy.optimize import linear_sum_assignment
 from fsglib.attitude.solver import dcm_to_quat
 from fsglib.common.types import MatchedStar, MatchingResult, ObservedStar
 from fsglib.ephemeris.types import ReferenceStar
+from fsglib.extract.quality import blend_multipeak_fields_from_flags
 
 
 ARCSEC_PER_RAD = 206264.80624709636
@@ -647,6 +648,7 @@ def _build_matched_stars(
                     "weight_source": obs.flags.get("weight_source"),
                     "weight_mode": obs.flags.get("weight_mode"),
                     "predicted_xy": predicted_xy,
+                    **blend_multipeak_fields_from_flags(obs.flags, snr=obs.snr, flux=obs.flux),
                 },
             )
         )

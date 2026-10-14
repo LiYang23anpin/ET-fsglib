@@ -11,6 +11,7 @@ import itertools
 from collections import defaultdict
 from typing import List, Dict, Optional, Tuple
 from fsglib.common.types import ObservedStar, MatchedStar
+from fsglib.extract.quality import blend_multipeak_fields_from_flags
 
 class TriangleMatcher:
     def __init__(self, gsc_path: str, angle_tol_deg: float = 0.05, max_stars: int = 15):
@@ -180,6 +181,7 @@ class TriangleMatcher:
                         "sigma_angle_arcsec": obs.sigma_angle_arcsec,
                         "weight_source": obs.flags.get("weight_source"),
                         "weight_mode": obs.flags.get("weight_mode"),
+                        **blend_multipeak_fields_from_flags(obs.flags, snr=obs.snr, flux=obs.flux),
                     }
                 ))
                 

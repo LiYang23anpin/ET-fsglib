@@ -10,6 +10,11 @@ from scipy.spatial.transform import Rotation
 
 from fsglib.attitude.solver import quat_to_dcm, solve_attitude
 from fsglib.common.coords import radec_to_unit_vector
+from fsglib.extract.quality import (
+    BLEND_MULTIPEAK_COMPONENTS_KEY,
+    BLEND_MULTIPEAK_LIKELIHOOD_KEY,
+    blend_multipeak_fields_from_flags,
+)
 
 
 def _safe_float(value: Any) -> float | None:
@@ -702,6 +707,14 @@ def compute_guide_error_audit(
                 solution_residual_model = _angle_arcsec_between(c_ib @ matched_star.los_inertial, model_body)
                 solution_residual_exact = _angle_arcsec_between(c_ib @ matched_star.los_inertial, truth_exact_body)
 
+            blend_fields = blend_multipeak_fields_from_flags(
+                matched_star.flags if matched_star is not None else candidate.flags,
+                snr=candidate.snr,
+                flux=candidate.flux,
+                peak=candidate.peak,
+                area=candidate.area,
+            )
+
             entry = {
                 "detector_id": detector_id,
                 "observed_source_id": observed_source_id,
@@ -716,6 +729,8 @@ def compute_guide_error_audit(
                 "flux": float(candidate.flux),
                 "peak": float(candidate.peak),
                 "area_pix": int(candidate.area),
+                "blend_multipeak_likelihood": blend_fields[BLEND_MULTIPEAK_LIKELIHOOD_KEY],
+                "blend_multipeak_components": blend_fields[BLEND_MULTIPEAK_COMPONENTS_KEY],
                 "matched": bool(matched_star is not None),
                 "matched_catalog_id": None if matched_star is None else int(matched_star.catalog_id),
                 "match_is_correct": match_is_correct,

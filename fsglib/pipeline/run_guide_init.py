@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+from datetime import datetime
+from functools import lru_cache
+import hashlib
 import json
 import sys
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pandas as pd
 from astropy.table import Table
 
 from fsglib.attitude.solver import solve_attitude
@@ -13,7 +17,10 @@ from fsglib.common.coords import radec_to_unit_vector
 from fsglib.common.io import load_npz_frame
 from fsglib.common.types import AttitudeSolveInput, MatchingContext, ObservedStar
 from fsglib.ephemeris.guide_geometry import build_exact_focalplane_geometry_adapter
-from fsglib.ephemeris.pipeline import reference_weight_from_magnitudes
+from fsglib.ephemeris.pipeline import (
+    project_tabular_catalog_rows_to_detector,
+    reference_weight_from_magnitudes,
+)
 from fsglib.ephemeris.types import ReferenceStar
 from fsglib.extract.pipeline import extract_stars
 from fsglib.match.pipeline import match_stars
@@ -37,12 +44,15 @@ def _load_et_coord(cfg: dict) -> tuple[Any, Any, Any, Any]:
 
     data_dir = Path(et_cfg["data_dir"]).expanduser().resolve()
     config_factory = et_cfg.get("config_factory")
-    if config_factory is None:
-        registry = load_registry(data_dir)
-    else:
-        registry = load_registry(data_dir, getattr(ETCoordConfig, str(config_factory))())
+    coord_config = ETCoordConfig() if config_factory is None else getattr(ETCoordConfig, str(config_factory))()
+    if "strict_validation" in et_cfg:
+        coord_config.strict_validation = bool(et_cfg["strict_validation"])
+    registry = load_registry(data_dir, coord_config)
     transformer = Transformer(registry)
-    catalog = GaiaCatalog(Path(et_cfg["gaia_root_dir"]).expanduser().resolve())
+    catalog = GaiaCatalog(
+        Path(et_cfg["gaia_root_dir"]).expanduser().resolve(),
+        cache_size=int(et_cfg.get("gaia_cache_size", 8)),
+    )
     return registry, transformer, catalog, GaiaSourceFilter
 
 
@@ -51,6 +61,380 @@ def _guide_entries(cfg: dict) -> list[dict]:
     if not entries:
         raise ValueError("guide_init.detector_batches is empty")
     return entries
+
+
+@lru_cache(maxsize=4)
+def _read_reference_candidate_pool_csv(csv_path: str) -> pd.DataFrame:
+    return pd.read_csv(csv_path)
+
+
+def _reference_candidate_pool_path(cfg: dict) -> Path | None:
+    value = cfg.get("guide_init", {}).get("reference_candidate_pool_csv")
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    return Path(text).expanduser().resolve()
+
+
+def _reference_catalog_mode(cfg: dict) -> str:
+    return "candidate_pool_projected_cache" if _reference_candidate_pool_path(cfg) is not None else "et_coord_query"
+
+
+def _reference_candidate_pool_detector_map(cfg: dict) -> dict[str, str]:
+    mapping = cfg.get("guide_init", {}).get("reference_candidate_pool_detector_map") or {}
+    return {str(key): str(value) for key, value in mapping.items()}
+
+
+def _reference_candidate_pool_projected_cache_path(cfg: dict) -> Path | None:
+    raw_csv_path = _reference_candidate_pool_path(cfg)
+    if raw_csv_path is None:
+        return None
+    configured = cfg.get("guide_init", {}).get("reference_candidate_pool_projected_cache_csv")
+    if configured is not None and str(configured).strip():
+        return Path(str(configured)).expanduser().resolve()
+    return raw_csv_path.with_name(f"{raw_csv_path.stem}__projected_cache.csv")
+
+
+def _reference_candidate_pool_projected_cache_meta_path(cfg: dict) -> Path | None:
+    cache_path = _reference_candidate_pool_projected_cache_path(cfg)
+    if cache_path is None:
+        return None
+    return Path(f"{cache_path}.meta.json")
+
+
+def _reference_candidate_pool_projected_cache_columns() -> list[str]:
+    return [
+        "source_id",
+        "runtime_detector_id",
+        "source_detector_id",
+        "catalog_detector_id",
+        "ra_deg",
+        "dec_deg",
+        "g_mean_mag",
+        "xpix",
+        "ypix",
+        "geometric_ra_deg",
+        "geometric_dec_deg",
+        "los_inertial_x",
+        "los_inertial_y",
+        "los_inertial_z",
+        "observer_astrometry_applied",
+        "annual_parallax_applied",
+        "velocity_aberration_applied",
+        "observer_state_model",
+        "observer_epoch_jyear",
+        "astrometry_source",
+        "target_epoch",
+    ]
+
+
+def _reference_candidate_pool_projected_cache_inputs(cfg: dict, *, target_epoch: float) -> dict:
+    raw_csv_path = _reference_candidate_pool_path(cfg)
+    if raw_csv_path is None:
+        raise ValueError("guide_init.reference_candidate_pool_csv is required for projected cache")
+    raw_stat = raw_csv_path.stat()
+    et_cfg = cfg.get("et_coord", {})
+    eph_cfg = cfg.get("ephemeris", {})
+    cache_inputs = {
+        "cache_schema_version": 1,
+        "raw_csv_path": str(raw_csv_path),
+        "raw_csv_size_bytes": int(raw_stat.st_size),
+        "raw_csv_mtime_ns": int(raw_stat.st_mtime_ns),
+        "target_epoch": float(target_epoch),
+        "reference_candidate_pool_detector_map": _reference_candidate_pool_detector_map(cfg),
+        "runtime_detector_ids": [str(entry["detector_id"]) for entry in _guide_entries(cfg)],
+        "et_coord": {
+            "data_dir": str(et_cfg.get("data_dir", "")),
+            "config_factory": et_cfg.get("config_factory"),
+            "strict_validation": bool(et_cfg.get("strict_validation", True)),
+        },
+        "ephemeris": {
+            "enable_proper_motion": bool(eph_cfg.get("enable_proper_motion", False)),
+            "reference_epoch_default": eph_cfg.get("reference_epoch_default"),
+        },
+    }
+    if bool(eph_cfg.get("enable_annual_parallax", False)) or bool(eph_cfg.get("enable_dva", False)):
+        # 新增：observer_astrometry 会改变投影坐标和LOS，必须写入cache key避免复用旧cache。
+        cache_inputs["cache_schema_version"] = 2
+        cache_inputs["ephemeris"].update(
+            {
+                "enable_annual_parallax": bool(eph_cfg.get("enable_annual_parallax", False)),
+                "enable_dva": bool(eph_cfg.get("enable_dva", False)),
+                "observer_state_model": eph_cfg.get("observer_state_model"),
+                "observer_epoch_jyear": eph_cfg.get("observer_epoch_jyear"),
+                "simple_l2_orbit": eph_cfg.get("simple_l2_orbit", {}) or {},
+            }
+        )
+    return cache_inputs
+
+
+def _reference_candidate_pool_projected_cache_expected_meta(cfg: dict, *, target_epoch: float) -> dict:
+    cache_inputs = _reference_candidate_pool_projected_cache_inputs(cfg, target_epoch=target_epoch)
+    cache_key = hashlib.sha256(
+        json.dumps(cache_inputs, sort_keys=True, ensure_ascii=True).encode("utf-8")
+    ).hexdigest()
+    return {
+        "cache_schema_version": int(cache_inputs["cache_schema_version"]),
+        "cache_key": cache_key,
+        "cache_inputs": cache_inputs,
+    }
+
+
+@lru_cache(maxsize=4)
+def _read_reference_candidate_pool_projected_cache_csv(csv_path: str) -> pd.DataFrame:
+    return pd.read_csv(
+        csv_path,
+        dtype={
+            "runtime_detector_id": "string",
+            "source_detector_id": "string",
+            "catalog_detector_id": "string",
+            "astrometry_source": "string",
+        },
+    )
+
+
+def _build_reference_los_inertial(row, ra_deg: float, dec_deg: float) -> np.ndarray:
+    los_x = getattr(row, "los_inertial_x", None)
+    los_y = getattr(row, "los_inertial_y", None)
+    los_z = getattr(row, "los_inertial_z", None)
+    try:
+        los = np.array([float(los_x), float(los_y), float(los_z)], dtype=np.float64)
+    except (TypeError, ValueError):
+        los = None
+    if los is not None and np.all(np.isfinite(los)):
+        return los
+    return radec_to_unit_vector(ra_deg, dec_deg)
+
+
+def _build_reference_candidate_pool_projected_cache(
+    cfg: dict,
+    transformer,
+    *,
+    target_epoch: float,
+) -> tuple[pd.DataFrame, dict]:
+    pool = _load_reference_candidate_pool(cfg)
+    if pool is None:
+        return pd.DataFrame(columns=_reference_candidate_pool_projected_cache_columns()), {}
+
+    detector_ids = pool["detector_id"].astype(str)
+    projected_frames: list[pd.DataFrame] = []
+    per_detector_stats: dict[str, dict[str, int | str]] = {}
+
+    for entry in _guide_entries(cfg):
+        runtime_detector_id = str(entry["detector_id"])
+        source_detector_id = _reference_candidate_pool_source_detector_id(cfg, runtime_detector_id)
+        detector_rows = pool.loc[detector_ids == source_detector_id].copy()
+        projected_rows = project_tabular_catalog_rows_to_detector(
+            detector_rows.to_dict("records"),
+            detector_id=runtime_detector_id,
+            transformer=transformer,
+            cfg=cfg,
+            target_epoch=target_epoch,
+        )
+        cache_rows: list[dict[str, Any]] = []
+        for row in projected_rows:
+            astrometry_meta = row.get("astrometry_meta") or {}
+            geometric_ra = row.get("propagated_ra_deg")
+            geometric_dec = row.get("propagated_dec_deg")
+            if geometric_ra is None:
+                geometric_ra = row["ra_deg"]
+            if geometric_dec is None:
+                geometric_dec = row["dec_deg"]
+            # 新增：缓存的ra/dec与LOS均为投影时使用的apparent方向，geometric_*保留传播后的几何方向便于审计。
+            los_inertial = radec_to_unit_vector(float(row["ra_deg"]), float(row["dec_deg"]))
+            cache_rows.append(
+                {
+                    "source_id": int(row["source_id"]),
+                    "runtime_detector_id": runtime_detector_id,
+                    "source_detector_id": source_detector_id,
+                    "catalog_detector_id": str(row.get("catalog_detector_id")),
+                    "ra_deg": float(row["ra_deg"]),
+                    "dec_deg": float(row["dec_deg"]),
+                    "g_mean_mag": row.get("g_mean_mag"),
+                    "xpix": float(row["xpix"]),
+                    "ypix": float(row["ypix"]),
+                    "geometric_ra_deg": float(geometric_ra),
+                    "geometric_dec_deg": float(geometric_dec),
+                    "los_inertial_x": float(los_inertial[0]),
+                    "los_inertial_y": float(los_inertial[1]),
+                    "los_inertial_z": float(los_inertial[2]),
+                    "observer_astrometry_applied": bool(
+                        astrometry_meta.get("observer_astrometry_applied", False)
+                    ),
+                    "annual_parallax_applied": bool(
+                        astrometry_meta.get("annual_parallax_applied", False)
+                    ),
+                    "velocity_aberration_applied": bool(
+                        astrometry_meta.get("velocity_aberration_applied", False)
+                    ),
+                    "observer_state_model": astrometry_meta.get("observer_state_model"),
+                    "observer_epoch_jyear": astrometry_meta.get("observer_epoch_jyear"),
+                    "astrometry_source": str(row.get("astrometry_source", "candidate_pool_projected_cache")),
+                    "target_epoch": float(target_epoch),
+                }
+            )
+        projected_frames.append(
+            pd.DataFrame.from_records(cache_rows, columns=_reference_candidate_pool_projected_cache_columns())
+        )
+        per_detector_stats[runtime_detector_id] = {
+            "source_detector_id": source_detector_id,
+            "input_rows": int(len(detector_rows)),
+            "projected_rows": int(len(cache_rows)),
+        }
+
+    if projected_frames:
+        projected_pool = pd.concat(projected_frames, ignore_index=True)
+    else:
+        projected_pool = pd.DataFrame(columns=_reference_candidate_pool_projected_cache_columns())
+
+    cache_meta = _reference_candidate_pool_projected_cache_expected_meta(cfg, target_epoch=target_epoch)
+    cache_meta.update(
+        {
+            "cache_built_at_utc": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+            "cache_row_count": int(len(projected_pool)),
+            "per_detector": per_detector_stats,
+        }
+    )
+    return projected_pool, cache_meta
+
+
+def _load_or_build_reference_candidate_pool_projected_cache(
+    cfg: dict,
+    transformer,
+    *,
+    target_epoch: float,
+) -> tuple[pd.DataFrame | None, dict]:
+    cache_csv_path = _reference_candidate_pool_projected_cache_path(cfg)
+    cache_meta_path = _reference_candidate_pool_projected_cache_meta_path(cfg)
+    if cache_csv_path is None or cache_meta_path is None:
+        return None, {"reference_candidate_pool_cache_status": "disabled"}
+
+    expected_meta = _reference_candidate_pool_projected_cache_expected_meta(cfg, target_epoch=target_epoch)
+    if cache_csv_path.exists() and cache_meta_path.exists():
+        try:
+            stored_meta = json.loads(cache_meta_path.read_text(encoding="utf-8"))
+            if stored_meta.get("cache_key") == expected_meta["cache_key"]:
+                frame = _read_reference_candidate_pool_projected_cache_csv(str(cache_csv_path)).copy()
+                stored_meta = dict(stored_meta)
+                stored_meta["reference_candidate_pool_cache_status"] = "reused"
+                stored_meta["reference_candidate_pool_projected_cache_csv"] = str(cache_csv_path)
+                stored_meta["reference_candidate_pool_projected_cache_meta_json"] = str(cache_meta_path)
+                return frame, stored_meta
+        except (OSError, json.JSONDecodeError, ValueError):
+            pass
+
+    projected_pool, cache_meta = _build_reference_candidate_pool_projected_cache(
+        cfg,
+        transformer,
+        target_epoch=target_epoch,
+    )
+    cache_csv_path.parent.mkdir(parents=True, exist_ok=True)
+    projected_pool.to_csv(cache_csv_path, index=False)
+    cache_meta_path.write_text(
+        json.dumps(cache_meta, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+    _read_reference_candidate_pool_projected_cache_csv.cache_clear()
+    cache_meta = dict(cache_meta)
+    cache_meta["reference_candidate_pool_cache_status"] = "created_or_rebuilt"
+    cache_meta["reference_candidate_pool_projected_cache_csv"] = str(cache_csv_path)
+    cache_meta["reference_candidate_pool_projected_cache_meta_json"] = str(cache_meta_path)
+    return projected_pool.copy(), cache_meta
+
+
+def _reference_candidate_pool_source_detector_id(cfg: dict, detector_id: str) -> str:
+    mapping = _reference_candidate_pool_detector_map(cfg)
+    if not mapping:
+        raise ValueError(
+            "guide_init.reference_candidate_pool_detector_map is required when "
+            "guide_init.reference_candidate_pool_csv is configured"
+        )
+    if detector_id not in mapping:
+        raise ValueError(
+            f"guide_init.reference_candidate_pool_detector_map is missing detector {detector_id!r}"
+        )
+    return str(mapping[detector_id])
+
+
+def _candidate_pool_required_columns() -> tuple[str, ...]:
+    return (
+        "source_id",
+        "ra",
+        "dec",
+        "phot_g_mean_mag",
+        "detector_id",
+    )
+
+
+def _load_reference_candidate_pool(cfg: dict) -> pd.DataFrame | None:
+    csv_path = _reference_candidate_pool_path(cfg)
+    if csv_path is None:
+        return None
+    frame = _read_reference_candidate_pool_csv(str(csv_path)).copy()
+    missing = [column for column in _candidate_pool_required_columns() if column not in frame.columns]
+    if missing:
+        raise ValueError(
+            "guide_init.reference_candidate_pool_csv is missing required columns: "
+            + ", ".join(missing)
+        )
+    return frame
+
+
+def _apply_reference_magnitude_limits(
+    frame: pd.DataFrame,
+    g_mag_min: float | None,
+    g_mag_max: float | None,
+) -> pd.DataFrame:
+    selected = frame.copy()
+    if "g_mean_mag" not in selected.columns:
+        return selected
+    if g_mag_min is not None:
+        selected = selected.loc[selected["g_mean_mag"] >= float(g_mag_min)]
+    if g_mag_max is not None:
+        selected = selected.loc[selected["g_mean_mag"] <= float(g_mag_max)]
+    return selected.copy()
+
+
+def _candidate_pool_reference_frame_for_detector(
+    cfg: dict,
+    transformer,
+    detector_id: str,
+    *,
+    target_epoch: float,
+) -> tuple[pd.DataFrame | None, dict]:
+    projected_pool, cache_meta = _load_or_build_reference_candidate_pool_projected_cache(
+        cfg,
+        transformer,
+        target_epoch=target_epoch,
+    )
+    if projected_pool is None:
+        return None, {"reference_catalog_mode": "et_coord_query"}
+    source_detector_id = _reference_candidate_pool_source_detector_id(cfg, detector_id)
+    frame = projected_pool.loc[
+        projected_pool["runtime_detector_id"].astype(str) == str(detector_id)
+    ].copy()
+    per_detector_meta = (cache_meta.get("per_detector") or {}).get(detector_id, {})
+    return frame, {
+        "reference_catalog_mode": "candidate_pool_projected_cache",
+        "reference_candidate_pool_csv": (
+            None if _reference_candidate_pool_path(cfg) is None else str(_reference_candidate_pool_path(cfg))
+        ),
+        "reference_candidate_pool_projected_cache_csv": cache_meta.get(
+            "reference_candidate_pool_projected_cache_csv"
+        ),
+        "reference_candidate_pool_projected_cache_meta_json": cache_meta.get(
+            "reference_candidate_pool_projected_cache_meta_json"
+        ),
+        "reference_candidate_pool_cache_status": cache_meta.get("reference_candidate_pool_cache_status"),
+        "reference_candidate_pool_cache_key": cache_meta.get("cache_key"),
+        "reference_candidate_pool_source_detector_id": source_detector_id,
+        "reference_candidate_pool_input_rows": int(per_detector_meta.get("input_rows", len(frame))),
+        "reference_candidate_pool_projected_rows": int(
+            per_detector_meta.get("projected_rows", len(frame))
+        ),
+    }
 
 
 def _frame_path(batch_path: Path, frame_index: int) -> Path:
@@ -286,7 +670,13 @@ def _build_observed_stars(
     return observed, detector_stats, detector_contexts
 
 
-def _build_reference_stars(cfg: dict, registry, catalog, GaiaSourceFilter) -> tuple[list[ReferenceStar], dict]:
+def _build_reference_stars(
+    cfg: dict,
+    registry,
+    catalog,
+    GaiaSourceFilter,
+    transformer=None,
+) -> tuple[list[ReferenceStar], dict]:
     guide_cfg = cfg["guide_init"]
     g_mag_min = guide_cfg.get("catalog_g_mag_min")
     if g_mag_min is not None:
@@ -310,14 +700,28 @@ def _build_reference_stars(cfg: dict, registry, catalog, GaiaSourceFilter) -> tu
     filters = GaiaSourceFilter(**filter_kwargs)
     for entry in _guide_entries(cfg):
         detector_id = str(entry["detector_id"])
-        frame = query_detector_sources(
-            registry,
-            catalog,
-            detector_id,
-            filters=filters,
-            include_coords=("pixel",),
-            target_epoch=target_epoch,
-        )
+        reference_source_meta = {"reference_catalog_mode": "et_coord_query"}
+        frame = None
+        if _reference_candidate_pool_path(cfg) is not None:
+            if transformer is None:
+                raise ValueError("transformer is required when using guide_init.reference_candidate_pool_csv")
+            frame, reference_source_meta = _candidate_pool_reference_frame_for_detector(
+                cfg,
+                transformer,
+                detector_id,
+                target_epoch=target_epoch,
+            )
+        if frame is None:
+            frame = query_detector_sources(
+                registry,
+                catalog,
+                detector_id,
+                filters=filters,
+                include_coords=("pixel",),
+                target_epoch=target_epoch,
+            )
+
+        frame = _apply_reference_magnitude_limits(frame, g_mag_min, g_mag_max)
         frame = frame.sort_values("g_mean_mag", ascending=True)
         frame = frame.head(preselect_topk).copy()
 
@@ -343,6 +747,7 @@ def _build_reference_stars(cfg: dict, registry, catalog, GaiaSourceFilter) -> tu
             "topk": topk,
             "preselect_topk": preselect_topk,
             "isolation_radius_pix": isolation_radius_pix,
+            **reference_source_meta,
         }
         for row in frame.itertuples(index=False):
             mag_g = float(row.g_mean_mag)
@@ -352,23 +757,28 @@ def _build_reference_stars(cfg: dict, registry, catalog, GaiaSourceFilter) -> tu
             )
             ra_deg = float(row.ra_deg)
             dec_deg = float(row.dec_deg)
+            reference_meta = {
+                "ra_deg": ra_deg,
+                "dec_deg": dec_deg,
+                "propagated_ra_deg": ra_deg,
+                "propagated_dec_deg": dec_deg,
+                "target_epoch": target_epoch,
+            }
+            reference_meta["astrometry_source"] = str(
+                getattr(row, "astrometry_source", reference_source_meta["reference_catalog_mode"])
+            )
             reference.append(
                 ReferenceStar(
                     catalog_id=int(row.source_id),
                     time_s=0.0,
-                    los_inertial=radec_to_unit_vector(ra_deg, dec_deg),
+                    los_inertial=_build_reference_los_inertial(row, ra_deg, dec_deg),
                     mag_g=mag_g,
                     detector_ids_visible=[detector_id],
                     predicted_xy={detector_id: (float(row.xpix), float(row.ypix))},
                     predicted_valid={detector_id: True},
                     weight_hint=weight_hint,
                     meta={
-                        "ra_deg": ra_deg,
-                        "dec_deg": dec_deg,
-                        "propagated_ra_deg": ra_deg,
-                        "propagated_dec_deg": dec_deg,
-                        "target_epoch": target_epoch,
-                        "astrometry_source": "et_coord",
+                        **reference_meta,
                         **weight_meta,
                     },
                 )
@@ -395,7 +805,13 @@ def run_guide_first_frame_init(cfg: dict, *, include_debug_context: bool = False
         geometry_adapter,
         calib,
     )
-    reference, reference_stats = _build_reference_stars(cfg, registry, catalog, GaiaSourceFilter)
+    reference, reference_stats = _build_reference_stars(
+        cfg,
+        registry,
+        catalog,
+        GaiaSourceFilter,
+        transformer,
+    )
 
     match_ctx = MatchingContext(
         mode="init",
@@ -522,6 +938,13 @@ def run_guide_first_frame_init(cfg: dict, *, include_debug_context: bool = False
             ),
             "catalog_g_mag_max": float(cfg["guide_init"]["catalog_g_mag_max"]),
             "max_observed_per_detector": int(cfg["guide_init"].get("max_observed_per_detector", 0)),
+            "reference_catalog_mode": _reference_catalog_mode(cfg),
+            "reference_candidate_pool_csv": (
+                None
+                if _reference_candidate_pool_path(cfg) is None
+                else str(_reference_candidate_pool_path(cfg))
+            ),
+            "reference_candidate_pool_detector_map": _reference_candidate_pool_detector_map(cfg),
         },
     }
     if include_debug_context:

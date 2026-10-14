@@ -2,6 +2,10 @@ import numpy as np
 from scipy import ndimage
 
 from fsglib.common.types import PreprocessedFrame, StarCandidate
+from fsglib.extract.quality import compute_blend_multipeak_likelihood
+
+
+_PHOTUTILS_SOURCE_PROPERTIES_API = "SourceCatalog"
 
 
 def _expanded_bbox(
@@ -349,13 +353,15 @@ def _validate_psf_template_fit_interface(cfg: dict) -> None:
     )
 
 
-def _shape_metrics_from_mask(
-    image: np.ndarray,
-    mask: np.ndarray,
+def _shape_metrics_from_pixels(
+    values: np.ndarray,
+    xs: np.ndarray,
+    ys: np.ndarray,
     peak: float,
 ) -> dict:
-    ys, xs = np.where(mask)
-    weights = np.maximum(np.asarray(image[mask], dtype=np.float64), 0.0)
+    xs = np.asarray(xs, dtype=np.float64)
+    ys = np.asarray(ys, dtype=np.float64)
+    weights = np.maximum(np.asarray(values, dtype=np.float64), 0.0)
     flux = float(np.sum(weights))
     area = int(xs.size)
     if area <= 1 or flux <= 0.0 or not np.isfinite(flux):
@@ -413,6 +419,15 @@ def _shape_metrics_from_mask(
     }
 
 
+def _shape_metrics_from_mask(
+    image: np.ndarray,
+    mask: np.ndarray,
+    peak: float,
+) -> dict:
+    ys, xs = np.where(mask)
+    return _shape_metrics_from_pixels(image[mask], xs, ys, peak)
+
+
 def _blend_config(cfg: dict) -> dict:
     default_cfg = {
         "enabled": True,
@@ -427,6 +442,48 @@ def _blend_config(cfg: dict) -> dict:
     return default_cfg
 
 
+def _extract_backend(cfg: dict) -> str:
+    backend = str(cfg.get("extract", {}).get("backend", "hysteresis"))
+    if backend not in {"hysteresis", "photutils"}:
+        raise ValueError("extract.backend must be 'hysteresis' or 'photutils'")
+    return backend
+
+
+def _photutils_config(cfg: dict) -> dict:
+    default_cfg = {
+        "threshold_sigma": 3.0,
+        "npixels": 5,
+        "deblend_nlevels": 32,
+        "deblend_contrast": 0.01,
+        "connectivity": 8,
+    }
+    default_cfg.update(dict(cfg.get("extract", {}).get("photutils", {})))
+    default_cfg["threshold_sigma"] = _finite_nonnegative_float(
+        default_cfg["threshold_sigma"],
+        "photutils.threshold_sigma",
+    )
+    default_cfg["npixels"] = _finite_nonnegative_int(
+        default_cfg["npixels"],
+        "photutils.npixels",
+    )
+    if default_cfg["npixels"] <= 0:
+        raise ValueError("extract.photutils.npixels must be a positive integer")
+    default_cfg["deblend_nlevels"] = _finite_nonnegative_int(
+        default_cfg["deblend_nlevels"],
+        "photutils.deblend_nlevels",
+    )
+    if default_cfg["deblend_nlevels"] <= 0:
+        raise ValueError("extract.photutils.deblend_nlevels must be a positive integer")
+    default_cfg["deblend_contrast"] = _finite_nonnegative_float(
+        default_cfg["deblend_contrast"],
+        "photutils.deblend_contrast",
+    )
+    default_cfg["connectivity"] = int(default_cfg.get("connectivity", 8))
+    if default_cfg["connectivity"] not in {4, 8}:
+        raise ValueError("extract.photutils.connectivity must be 4 or 8")
+    return default_cfg
+
+
 def _local_peak_summary(
     image: np.ndarray,
     seg: np.ndarray,
@@ -434,21 +491,41 @@ def _local_peak_summary(
     local_max: np.ndarray,
     threshold_sigma: float,
 ) -> dict:
-    peak_mask = seg & local_max & (snr_map > threshold_sigma)
+    return _local_peak_summary_from_local(
+        image,
+        snr_map,
+        local_max,
+        seg,
+        0,
+        0,
+        threshold_sigma,
+    )
+
+
+def _local_peak_summary_from_local(
+    image_window: np.ndarray,
+    snr_window: np.ndarray,
+    local_max_window: np.ndarray,
+    local_seg: np.ndarray,
+    x_offset: int,
+    y_offset: int,
+    threshold_sigma: float,
+) -> dict:
+    peak_mask = local_seg & local_max_window & (snr_window > threshold_sigma)
     labeled, num = ndimage.label(peak_mask, structure=np.ones((3, 3), dtype=bool))
     peaks = []
     for label_id in range(1, num + 1):
         ys, xs = np.where(labeled == label_id)
         if xs.size == 0:
             continue
-        values = image[ys, xs]
+        values = image_window[ys, xs]
         idx = int(np.argmax(values))
         peaks.append(
             {
-                "x_pix": int(xs[idx]),
-                "y_pix": int(ys[idx]),
+                "x_pix": int(xs[idx]) + int(x_offset),
+                "y_pix": int(ys[idx]) + int(y_offset),
                 "peak": float(values[idx]),
-                "snr": float(snr_map[ys[idx], xs[idx]]),
+                "snr": float(snr_window[ys[idx], xs[idx]]),
             }
         )
     peaks.sort(key=lambda item: item["peak"], reverse=True)
@@ -458,7 +535,287 @@ def _local_peak_summary(
     }
 
 
+def _photutils_extract_stars(frame: PreprocessedFrame, cfg: dict) -> list[StarCandidate]:
+    try:
+        from photutils.segmentation import SourceCatalog, deblend_sources, detect_sources
+    except ImportError as exc:
+        raise ImportError(
+            "extract.backend=photutils requires photutils in the active Python environment"
+        ) from exc
+
+    image = np.asarray(frame.image, dtype=np.float64)
+    noise = np.asarray(frame.noise_map, dtype=np.float64)
+    mask = np.asarray(frame.valid_mask, dtype=bool)
+    extract_cfg = cfg["extract"]
+    centroid_method = str(extract_cfg.get("centroid_method", "weighted_centroid"))
+    if centroid_method == "psf_template_fit":
+        _validate_psf_template_fit_interface(cfg)
+    centroid_window_cfg = extract_cfg.get("centroid_window", {})
+    variance = _variance_array(frame)
+    min_sigma_pix = _centroid_min_sigma_pix(cfg)
+    blend_cfg = _blend_config(cfg)
+    phot_cfg = _photutils_config(cfg)
+
+    threshold = phot_cfg["threshold_sigma"] * np.maximum(noise, 1e-6)
+    invalid_mask = ~mask
+    segment_img = detect_sources(
+        image,
+        threshold,
+        int(phot_cfg["npixels"]),
+        connectivity=int(phot_cfg["connectivity"]),
+        mask=invalid_mask,
+    )
+    if segment_img is None or segment_img.nlabels == 0:
+        return []
+
+    if bool(blend_cfg.get("enabled", True)):
+        deblend_img = deblend_sources(
+            image,
+            segment_img,
+            int(phot_cfg["npixels"]),
+            nlevels=int(phot_cfg["deblend_nlevels"]),
+            contrast=float(phot_cfg["deblend_contrast"]),
+            connectivity=int(phot_cfg["connectivity"]),
+            progress_bar=False,
+        )
+    else:
+        deblend_img = segment_img
+
+    segment_data = np.asarray(segment_img.data, dtype=np.int64)
+    deblend_data = np.asarray(deblend_img.data, dtype=np.int64)
+    original_labels_by_deblend: dict[int, int] = {}
+    deblend_labels_by_original: dict[int, set[int]] = {}
+    for label in deblend_img.labels:
+        label_int = int(label)
+        label_mask = deblend_data == label_int
+        original_values = segment_data[label_mask]
+        original_values = original_values[original_values > 0]
+        if original_values.size == 0:
+            continue
+        original_label = int(np.bincount(original_values).argmax())
+        original_labels_by_deblend[label_int] = original_label
+        deblend_labels_by_original.setdefault(original_label, set()).add(label_int)
+
+    catalog = SourceCatalog(
+        image,
+        deblend_img,
+        error=np.sqrt(np.maximum(variance, 0.0)),
+        mask=invalid_mask,
+        background=np.broadcast_to(np.asarray(frame.background, dtype=np.float64), image.shape),
+        progress_bar=False,
+    )
+    candidates: list[StarCandidate] = []
+    for source in catalog:
+        label = int(source.label)
+        source_mask = deblend_data == label
+        ys, xs = np.where(source_mask)
+        if xs.size == 0:
+            continue
+        area = int(xs.size)
+        if area < extract_cfg["min_area"] or area > extract_cfg["max_area"]:
+            continue
+
+        bbox = _expanded_bbox(xs, ys, image.shape, int(extract_cfg.get("bbox_expand", 0)))
+        segment_values = np.asarray(image[source_mask], dtype=np.float64)
+        segment_variance = np.asarray(variance[source_mask], dtype=np.float64)
+        segment_noise = np.asarray(noise[source_mask], dtype=np.float64)
+        peak = float(np.max(segment_values))
+        peak_index = int(np.argmax(segment_values))
+        peak_x = int(xs[peak_index])
+        peak_y = int(ys[peak_index])
+
+        shape = _shape_metrics_from_pixels(segment_values, xs, ys, peak)
+        if extract_cfg.get("reject_degenerate_sources", False) and bool(
+            shape["shape_degenerate"]
+        ):
+            continue
+        min_fwhm_pix = extract_cfg.get("min_fwhm_pix")
+        if min_fwhm_pix is not None:
+            min_fwhm_pix = _finite_nonnegative_float(min_fwhm_pix, "min_fwhm_pix")
+            if float(shape["fwhm_pix"]) < min_fwhm_pix:
+                continue
+        max_sharpness = extract_cfg.get("max_sharpness")
+        if max_sharpness is not None:
+            max_sharpness = _finite_nonnegative_float(max_sharpness, "max_sharpness")
+            if float(shape["sharpness"]) > max_sharpness:
+                continue
+        if extract_cfg.get("reject_artifact_mask_overlap", False):
+            artifact_mask_margin_pix = _finite_nonnegative_int(
+                extract_cfg.get("artifact_mask_margin_pix", 0),
+                "artifact_mask_margin_pix",
+            )
+            artifact_reason = _artifact_overlap_reason(
+                getattr(frame, "artifact_masks", {}) or {},
+                bbox,
+                image.shape,
+                artifact_mask_margin_pix,
+            )
+            if artifact_reason is not None:
+                continue
+        max_ellipticity = extract_cfg.get("max_ellipticity")
+        if max_ellipticity is not None:
+            max_ellipticity = _finite_nonnegative_float(
+                max_ellipticity,
+                "max_ellipticity",
+            )
+            if float(shape["ellipticity"]) > max_ellipticity:
+                continue
+
+        if centroid_method == "weighted_centroid":
+            x = float(source.xcentroid)
+            y = float(source.ycentroid)
+            flux = float(source.segment_flux)
+            _, _, _, centroid_cov_pix = _centroid_from_values(
+                segment_values,
+                segment_variance,
+                xs,
+                ys,
+                min_sigma_pix=min_sigma_pix,
+            )
+            centroid_bbox = bbox
+        elif centroid_method == "adaptive_moment_centroid":
+            x, y, flux, centroid_cov_pix = _adaptive_moment_centroid_from_mask(
+                image,
+                variance,
+                source_mask,
+                min_sigma_pix=min_sigma_pix,
+            )
+            centroid_bbox = bbox
+        elif centroid_method in {
+            "fixed_window_first_moment",
+            "full_window_first_moment",
+        }:
+            window_size = int(centroid_window_cfg.get("size", 31))
+            centroid_bbox = _fixed_window_bbox(peak_x, peak_y, image.shape, window_size)
+            x, y, flux, centroid_cov_pix = _first_moment_in_bbox(
+                image,
+                variance,
+                centroid_bbox,
+                min_sigma_pix=min_sigma_pix,
+            )
+        else:
+            raise ValueError(f"Unsupported extract.centroid_method: {centroid_method}")
+
+        if flux <= 0 or not np.isfinite(x) or not np.isfinite(y):
+            continue
+        if _bbox_touches_edge(
+            centroid_bbox, image.shape, int(extract_cfg.get("reject_edge_margin", 0))
+        ):
+            continue
+
+        original_label = original_labels_by_deblend.get(label, label)
+        sibling_labels = sorted(deblend_labels_by_original.get(original_label, {label}))
+        original_segment_mask = segment_data == original_label
+        local_peaks = []
+        for sibling_label in sibling_labels:
+            sibling_mask = deblend_data == int(sibling_label)
+            sibling_values = np.asarray(image[sibling_mask], dtype=np.float64)
+            if sibling_values.size == 0:
+                continue
+            sibling_ys, sibling_xs = np.where(sibling_mask)
+            sibling_peak_index = int(np.argmax(sibling_values))
+            sibling_peak_value = float(sibling_values[sibling_peak_index])
+            sibling_peak_y = int(sibling_ys[sibling_peak_index])
+            sibling_peak_x = int(sibling_xs[sibling_peak_index])
+            sibling_snr = float(sibling_peak_value / max(float(noise[sibling_peak_y, sibling_peak_x]), 1e-6))
+            local_peaks.append(
+                {
+                    "x_pix": sibling_peak_x,
+                    "y_pix": sibling_peak_y,
+                    "peak": sibling_peak_value,
+                    "snr": sibling_snr,
+                    "segment_label": int(sibling_label),
+                }
+            )
+        local_peaks.sort(key=lambda item: item["peak"], reverse=True)
+        num_local_peaks = len(local_peaks)
+        blend_flag = bool(blend_cfg.get("enabled", True)) and num_local_peaks > 1
+        if blend_flag and blend_cfg["policy"] == "reject":
+            continue
+
+        snr_denominator = max(float(np.sqrt(np.sum(segment_noise ** 2))), 1e-12)
+        snr = float(np.sum(segment_values) / snr_denominator)
+        cov_eigvals = np.linalg.eigvalsh(np.asarray(centroid_cov_pix, dtype=np.float64))
+        sigma_x_pix = float(np.sqrt(max(float(centroid_cov_pix[0, 0]), 0.0)))
+        sigma_y_pix = float(np.sqrt(max(float(centroid_cov_pix[1, 1]), 0.0)))
+        sigma_radial_pix = float(np.sqrt(max(float(np.trace(centroid_cov_pix)), 0.0)))
+        flags = {
+            "centroid_method": centroid_method,
+            "raw_centroid_x_pix": float(x),
+            "raw_centroid_y_pix": float(y),
+            "centroid_covariance_source": "noise_propagation",
+            "centroid_cov_xx_pix2": float(centroid_cov_pix[0, 0]),
+            "centroid_cov_xy_pix2": float(centroid_cov_pix[0, 1]),
+            "centroid_cov_yy_pix2": float(centroid_cov_pix[1, 1]),
+            "centroid_sigma_x_pix": sigma_x_pix,
+            "centroid_sigma_y_pix": sigma_y_pix,
+            "centroid_sigma_radial_pix": sigma_radial_pix,
+            "centroid_sigma_major_pix": float(np.sqrt(max(float(cov_eigvals[-1]), 0.0))),
+            "centroid_sigma_minor_pix": float(np.sqrt(max(float(cov_eigvals[0]), 0.0))),
+            "centroid_min_sigma_pix": min_sigma_pix,
+            "segment_bbox": bbox,
+            "centroid_bbox": centroid_bbox,
+            "peak_x_pix": peak_x,
+            "peak_y_pix": peak_y,
+            "segmentation_mode": "photutils_detect_deblend",
+            "photutils_source_properties_api": _PHOTUTILS_SOURCE_PROPERTIES_API,
+            "photutils_threshold_sigma": float(phot_cfg["threshold_sigma"]),
+            "photutils_threshold_background_rms_mode": "pixel_noise_map",
+            "photutils_npixels": int(phot_cfg["npixels"]),
+            "photutils_deblend_nlevels": int(phot_cfg["deblend_nlevels"]),
+            "photutils_deblend_contrast": float(phot_cfg["deblend_contrast"]),
+            "photutils_segment_label": int(label),
+            "photutils_original_segment_label": int(original_label),
+            "photutils_original_segment_area_pix": int(np.count_nonzero(original_segment_mask)),
+            "photutils_sibling_segment_labels": sibling_labels,
+            "num_seed_pixels": int(np.count_nonzero(original_segment_mask)),
+            "shape_filter_passed": True,
+            "shape_ellipticity": float(shape["ellipticity"]),
+            "shape_fwhm_pix": float(shape["fwhm_pix"]),
+            "shape_sharpness": float(shape["sharpness"]),
+            "shape_roundness": float(shape["roundness"]),
+            "shape_degenerate": bool(shape["shape_degenerate"]),
+            "blend_flag": blend_flag,
+            "deblend_policy": blend_cfg["policy"],
+            "num_local_peaks": int(num_local_peaks),
+            "num_multi_peak": int(num_local_peaks),
+            "local_peaks": local_peaks,
+        }
+        blend_score, blend_components = compute_blend_multipeak_likelihood(
+            flags,
+            snr=snr,
+            flux=flux,
+            peak=peak,
+            area=area,
+        )
+        flags["area_pix"] = int(area)
+        flags["blend_multipeak_likelihood"] = float(blend_score)
+        flags["blend_multipeak_components"] = blend_components
+
+        candidates.append(
+            StarCandidate(
+                detector_id=frame.detector_id,
+                source_id=len(candidates),
+                x=x,
+                y=y,
+                flux=flux,
+                peak=peak,
+                area=area,
+                snr=snr,
+                bbox=centroid_bbox,
+                centroid_cov_pix=centroid_cov_pix,
+                shape=shape,
+                flags=flags,
+            )
+        )
+
+    return candidates
+
+
 def extract_stars(frame: PreprocessedFrame, cfg: dict) -> list[StarCandidate]:
+    if _extract_backend(cfg) == "photutils":
+        return _photutils_extract_stars(frame, cfg)
+
     image = frame.image
     noise = frame.noise_map
     mask = frame.valid_mask
@@ -506,11 +863,17 @@ def extract_stars(frame: PreprocessedFrame, cfg: dict) -> list[StarCandidate]:
         if area < extract_cfg["min_area"] or area > extract_cfg["max_area"]:
             continue
 
-        seg = np.zeros_like(mask, dtype=bool)
-        seg[y_slice, x_slice] = local_seg
+        image_window = image[y_slice, x_slice]
+        variance_window = variance[y_slice, x_slice]
+        noise_window = noise[y_slice, x_slice]
+        snr_window = snr_map[y_slice, x_slice]
+        local_max_window = local_max[y_slice, x_slice]
+        segment_values = np.asarray(image_window[local_seg], dtype=np.float64)
+        segment_variance = np.asarray(variance_window[local_seg], dtype=np.float64)
+        segment_noise = np.asarray(noise_window[local_seg], dtype=np.float64)
 
-        peak = float(np.max(image[seg]))
-        peak_index = int(np.argmax(image[seg]))
+        peak = float(np.max(segment_values))
+        peak_index = int(np.argmax(segment_values))
         peak_x = int(xs[peak_index])
         peak_y = int(ys[peak_index])
         segment_bbox = _expanded_bbox(
@@ -524,18 +887,20 @@ def extract_stars(frame: PreprocessedFrame, cfg: dict) -> list[StarCandidate]:
                 peak_threshold_sigma,
                 "deblend.peak_threshold_sigma",
             )
-        peak_summary = _local_peak_summary(
-            image,
-            seg,
-            snr_map,
-            local_max,
+        peak_summary = _local_peak_summary_from_local(
+            image_window,
+            snr_window,
+            local_max_window,
+            local_seg,
+            x_offset,
+            y_offset,
             peak_threshold_sigma,
         )
         blend_flag = bool(blend_cfg.get("enabled", True)) and peak_summary["num_local_peaks"] > 1
         if blend_flag and blend_cfg["policy"] == "reject":
             continue
 
-        shape = _shape_metrics_from_mask(image, seg, peak)
+        shape = _shape_metrics_from_pixels(segment_values, xs, ys, peak)
         if extract_cfg.get("reject_degenerate_sources", False) and bool(
             shape["shape_degenerate"]
         ):
@@ -573,14 +938,17 @@ def extract_stars(frame: PreprocessedFrame, cfg: dict) -> list[StarCandidate]:
                 continue
 
         if centroid_method == "weighted_centroid":
-            x, y, flux, centroid_cov_pix = _weighted_centroid_from_mask(
-                image,
-                variance,
-                seg,
+            x, y, flux, centroid_cov_pix = _centroid_from_values(
+                segment_values,
+                segment_variance,
+                xs,
+                ys,
                 min_sigma_pix=min_sigma_pix,
             )
             centroid_bbox = segment_bbox
         elif centroid_method == "adaptive_moment_centroid":
+            seg = np.zeros_like(mask, dtype=bool)
+            seg[y_slice, x_slice] = local_seg
             x, y, flux, centroid_cov_pix = _adaptive_moment_centroid_from_mask(
                 image,
                 variance,
@@ -611,8 +979,8 @@ def extract_stars(frame: PreprocessedFrame, cfg: dict) -> list[StarCandidate]:
         ):
             continue
 
-        snr_denominator = max(float(np.sqrt(np.sum(noise[seg] ** 2))), 1e-12)
-        snr = float(np.sum(image[seg]) / snr_denominator)
+        snr_denominator = max(float(np.sqrt(np.sum(segment_noise ** 2))), 1e-12)
+        snr = float(np.sum(segment_values) / snr_denominator)
         cov_eigvals = np.linalg.eigvalsh(np.asarray(centroid_cov_pix, dtype=np.float64))
         sigma_x_pix = float(np.sqrt(max(float(centroid_cov_pix[0, 0]), 0.0)))
         sigma_y_pix = float(np.sqrt(max(float(centroid_cov_pix[1, 1]), 0.0)))
@@ -650,6 +1018,16 @@ def extract_stars(frame: PreprocessedFrame, cfg: dict) -> list[StarCandidate]:
             "num_local_peaks": int(peak_summary["num_local_peaks"]),
             "local_peaks": peak_summary["local_peaks"],
         }
+        blend_score, blend_components = compute_blend_multipeak_likelihood(
+            flags,
+            snr=snr,
+            flux=flux,
+            peak=peak,
+            area=area,
+        )
+        flags["area_pix"] = int(area)
+        flags["blend_multipeak_likelihood"] = float(blend_score)
+        flags["blend_multipeak_components"] = blend_components
 
         candidates.append(
             StarCandidate(

@@ -51,6 +51,25 @@ def _extract_cfg(method: str, window_size: int = 5) -> dict:
     }
 
 
+def _photutils_extract_cfg(method: str = "weighted_centroid") -> dict:
+    return _deep_update(
+        _extract_cfg(method),
+        {
+            "extract": {
+                "backend": "photutils",
+                "min_area": 1,
+                "max_area": 100,
+                "photutils": {
+                    "threshold_sigma": 3.0,
+                    "npixels": 1,
+                    "deblend_nlevels": 32,
+                    "deblend_contrast": 0.01,
+                },
+            }
+        },
+    )
+
+
 def test_hysteresis_segments_keeps_compact_label_records():
     snr_map = np.zeros((9, 9), dtype=np.float64)
     for y, x in ((1, 1), (1, 7), (7, 1), (7, 7)):
@@ -89,6 +108,40 @@ def test_extract_stars_weighted_centroid_uses_segment_pixels_only():
     assert candidate.centroid_cov_pix.shape == (2, 2)
     assert candidate.flags["centroid_covariance_source"] == "noise_propagation"
     assert candidate.flags["centroid_sigma_x_pix"] > 0.0
+
+
+def test_photutils_backend_flags_blend_only_after_deblend_splits_segment():
+    image = np.zeros((21, 21), dtype=np.float64)
+    image[10, 8] = 30.0
+    image[10, 9] = 12.0
+    image[10, 10] = 8.0
+    image[10, 11] = 12.0
+    image[10, 12] = 28.0
+
+    candidates = extract_stars(_frame_from_image(image), cfg=_photutils_extract_cfg())
+
+    assert len(candidates) == 2
+    assert {candidate.flags["segmentation_mode"] for candidate in candidates} == {"photutils_detect_deblend"}
+    assert all(candidate.flags["blend_flag"] is True for candidate in candidates)
+    assert all(candidate.flags["num_local_peaks"] == 2 for candidate in candidates)
+    assert all(candidate.flags["num_multi_peak"] == 2 for candidate in candidates)
+    assert all(candidate.flags["photutils_original_segment_area_pix"] == 5 for candidate in candidates)
+    assert all(candidate.flags["photutils_deblend_contrast"] == 0.01 for candidate in candidates)
+    assert all(candidate.flags["photutils_source_properties_api"] == "SourceCatalog" for candidate in candidates)
+
+
+def test_photutils_backend_keeps_single_deblend_segment_unblended():
+    image = np.zeros((15, 15), dtype=np.float64)
+    image[7, 7] = 30.0
+    image[7, 8] = 12.0
+    image[8, 7] = 12.0
+
+    candidates = extract_stars(_frame_from_image(image), cfg=_photutils_extract_cfg())
+
+    assert len(candidates) == 1
+    assert candidates[0].flags["blend_flag"] is False
+    assert candidates[0].flags["num_local_peaks"] == 1
+    assert candidates[0].flags["num_multi_peak"] == 1
 
 
 def test_extract_stars_grows_connected_pixels_above_grow_threshold():
